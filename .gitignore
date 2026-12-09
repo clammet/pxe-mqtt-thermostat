@@ -1,6 +1,5 @@
 __pycache__/
 .venv/
-.pio/
 dist/
 /state/
 /config.toml
