@@ -1,0 +1,13 @@
+__pycache__/
+.venv/
+.pio/
+dist/
+/state/
+/config.toml
+/settings.json
+/.vscode/settings.json
+firmware/include/calibration.h
+/firmware/build/
+/firmware/managed_components/
+/firmware/sdkconfig
+/firmware/sdkconfig.old

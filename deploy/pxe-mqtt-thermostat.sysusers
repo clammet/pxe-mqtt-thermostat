@@ -1,0 +1,2 @@
+g pxe-mqtt-thermostat 2235
+u pxe-mqtt-thermostat 2235:2235 "PXE MQTT Thermostat"

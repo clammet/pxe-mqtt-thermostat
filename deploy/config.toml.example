@@ -1,0 +1,12 @@
+device_id = "valve_thermostat"
+name = "Valve Thermostat"
+timezone = "Australia/Melbourne"
+# Use serial/by-id/... if the board exports a unique USB serial number.
+serial_device = "ttyACM0"
+
+[mqtt]
+host = "home-stack.example.org"
+port = 1883
+username = "thermostat"
+password = "REPLACE_ME"
+tls = false

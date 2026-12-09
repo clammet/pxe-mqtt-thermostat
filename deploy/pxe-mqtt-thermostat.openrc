@@ -1,0 +1,16 @@
+#!/sbin/openrc-run
+
+description="PXE MQTT Thermostat"
+supervisor=supervise-daemon
+command=/usr/bin/python3
+command_args="-m pxe_mqtt_thermostat --state-dir /appdata/pxe-mqtt-thermostat --syslog"
+command_user=pxe-mqtt-thermostat:pxe-mqtt-thermostat
+directory=/usr/local/lib/pxe-mqtt-thermostat
+respawn_delay=5
+respawn_max=0
+umask=0077
+export PYTHONDONTWRITEBYTECODE=1
+
+depend() {
+    need fleet-ram-log
+}

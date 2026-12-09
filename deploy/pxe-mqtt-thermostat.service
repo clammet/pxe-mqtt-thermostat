@@ -1,0 +1,24 @@
+[Unit]
+Description=PXE MQTT Thermostat
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=pxe-mqtt-thermostat
+Group=pxe-mqtt-thermostat
+SupplementaryGroups=dialout
+StateDirectory=pxe-mqtt-thermostat
+StateDirectoryMode=0750
+ExecStart=python3 -m pxe_mqtt_thermostat
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
