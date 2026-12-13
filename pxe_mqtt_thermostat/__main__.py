@@ -9,13 +9,16 @@ import os
 from pathlib import Path
 import re
 import signal
-from threading import Event
+from threading import Event, Thread
 import time
 import tomllib
 from zoneinfo import ZoneInfo
 
-from .control import NUMBERS, TemperaturePID, load_settings, save_settings
+from .calibration import CALIBRATION_BUTTONS, CalibrationSession
+from .control import DIRECTION_SETTINGS, MOTOR_VOLTAGES, NUMBERS, VALVE_GEOMETRY, TemperaturePID, load_settings, save_settings
+from .firmware import FirmwareImage
 from .mqtt import Broker
+from .room_sensor import RoomSensor
 from .serial_link import READY, ValveLink
 
 LOG = logging.getLogger(__name__)
@@ -58,56 +61,78 @@ class Config:
         return cls(device_id, name, ZoneInfo(data["timezone"]), device, host, port, username, password, tls)
 
 
-def valve_request(settings, pid, sample, setpoint, now):
+def valve_request(settings, pid, sample, temperature, setpoint, now):
     if sample is None:
         pid.reset()
         return None, "usb_unavailable"
-    if sample.status not in READY or sample.travel is None or sample.position is None:
+    if sample.status not in READY or sample.position is None:
         pid.reset()
         return None, sample.status
-    if sample.temperature is None:
+    geometry = settings.valve_range
+    if geometry is None or not settings.valve_armed:
         pid.reset()
-        return 0.0, "temperature_unavailable"
-    maximum = min(settings.valve_max, sample.travel)
-    if settings.valve_min > maximum:
-        pid.reset()
-        return 0.0, "valve_min_exceeds_travel"
+        return None, "valve_setup_required"
     if settings.mode == "off":
         pid.reset()
-        return 0.0, sample.status
-    opening = pid.step(settings, setpoint, sample.temperature, now)
-    return settings.valve_min + (maximum - settings.valve_min) * opening, sample.status
+        return geometry.target(0), sample.status
+    if temperature is None:
+        pid.reset()
+        return geometry.target(0), "temperature_unavailable"
+    opening = pid.step(settings, setpoint, temperature, now)
+    return geometry.target(opening), sample.status
 
 
 def run(config, settings_path, stop):
     settings = load_settings(settings_path)
-    link = ValveLink(config.serial_device)
+    link = ValveLink(config.serial_device, FirmwareImage.load(), stop)
     broker = Broker(config)
+    calibration = CalibrationSession()
     pid = TemperaturePID()
+    room = RoomSensor()
+    sensor_stop = Event()
     telemetry = None
     last_frame = 0.0
     next_update = 0.0
     broker.start()
     try:
+        # Sensor I/O can stall on a bus fault. Keep it off the USB heartbeat loop.
+        Thread(target=room.monitor, args=(sensor_stop,), daemon=True).start()
         while not stop.wait(0.05):
             clock = time.monotonic()
             for telemetry in link.poll(clock):
                 last_frame = clock
             if link.port is None or clock - last_frame > TELEMETRY_TIMEOUT:
                 telemetry = None
+            if calibration.poll(clock, link.port, telemetry if last_frame == clock else None):
+                next_update = 0.0
             now = datetime.now(config.timezone)
             retry_keys = set()
             for key, payload in broker.pending():
                 try:
-                    updated = settings.command(key, payload, now)
+                    if key in CALIBRATION_BUTTONS and payload != "PRESS":
+                        raise ValueError("Expected a button press")
+                    if key == "calibrate":
+                        updated = calibration.disarm(settings, telemetry)
+                    elif key == "confirm_calibration":
+                        calibration.confirm(clock, link, telemetry, settings)
+                        updated = settings
+                    else:
+                        if key == "mode" and payload in ("heat", "auto"):
+                            if calibration.active:
+                                raise ValueError("Finish motor calibration before enabling the valve")
+                            if not settings.valve_armed and (telemetry is None or telemetry.status not in READY):
+                                raise ValueError("A calibrated, connected motor is required to enable the valve")
+                        updated = settings.command(key, payload, now)
                     if updated != settings:
                         save_settings(settings_path, updated)
                         if settings.mode != updated.mode or any(
                             getattr(settings, field) != getattr(updated, field)
-                            for field in ("kp", "ki", "kd", "valve_min", "valve_max")
+                            for field in ("kp", "ki", "kd", "valve_armed", *VALVE_GEOMETRY, *MOTOR_VOLTAGES)
                         ):
                             pid.reset()
                         settings = updated
+                    if key == "calibrate":
+                        calibration.request(clock, link)
                 except (ValueError, OSError) as exc:
                     LOG.warning("Rejected MQTT %s command: %s", key, exc)
                     retry_keys.add(key)
@@ -117,27 +142,38 @@ def run(config, settings_path, stop):
                 continue
             next_update = clock + HEARTBEAT
             setpoint = settings.setpoint(now)
-            target, status = valve_request(settings, pid, telemetry, setpoint, clock)
+            temperature, humidity = room.readings(time.monotonic())
+            target, status = valve_request(settings, pid, telemetry, temperature, setpoint, clock)
+            geometry = settings.valve_range
             if target is not None:
-                link.target(target, settings.speed, telemetry.travel)
+                link.target(target, settings.motor_speed, geometry, settings.supply_voltage, settings.motor_voltage_limit)
+            elif telemetry is not None and calibration.phase != "running":
+                link.stop_motion()
 
             position = telemetry.position if telemetry else None
             action = "off" if settings.mode == "off" else "idle"
-            if action == "idle" and position is not None and position > 0.6:
+            if action == "idle" and settings.valve_armed and position is not None and geometry.is_open(position):
                 action = "heating"
             broker.publish({
                 "mode": settings.mode,
                 "setpoint": round(setpoint, 1),
                 "action": action,
-                "temperature": telemetry.temperature if telemetry else None,
-                "humidity": telemetry.humidity if telemetry else None,
+                "temperature": temperature,
+                "humidity": humidity,
                 "valve_position": position,
-                "valve_target": round(target, 2) if target is not None else None,
+                "valve_target": target,
                 "status": status,
-                **{key: getattr(settings, key) for key in NUMBERS},
+                "motor_calibration": calibration.message or (
+                    "Controller unavailable" if telemetry is None else
+                    "Motor alignment saved" if telemetry.rotor_direction is not None else "Motor alignment required"
+                ),
+                "rotor_position": telemetry.rotor_position if telemetry else None,
+                "rotor_direction": telemetry.rotor_direction if telemetry else None,
+                **{key: getattr(settings, key) for key in (*NUMBERS, *DIRECTION_SETTINGS)},
                 **{f"schedule_{index}": slot for index, slot in enumerate(settings.slots, 1)},
             }, retry_keys)
     finally:
+        sensor_stop.set()
         link.close()
         broker.stop()
 

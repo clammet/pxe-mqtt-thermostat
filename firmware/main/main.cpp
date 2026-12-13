@@ -1,7 +1,10 @@
+#include "calibration_store.h"
+#include "firmware_update.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
 #include "driver/usb_serial_jtag.h"
+#include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_rom_sys.h"
 #include "esp_simplefoc.h"
@@ -11,54 +14,43 @@
 #include "freertos/task.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
-#ifdef THERMOSTAT_HAS_CALIBRATION
-#include "calibration.h"
-#else
-#include "calibration.example.h"
-#endif
+#include <limits>
 
 namespace {
-constexpr int pwmA = 4;
-constexpr int pwmB = 5;
-constexpr int pwmC = 6;
-constexpr gpio_num_t enablePin = GPIO_NUM_7;
+constexpr int pwmA = 10;
+constexpr int pwmB = 20;
+constexpr int pwmC = 21;
+constexpr gpio_num_t enablePin = GPIO_NUM_3;
 constexpr gpio_num_t i2cSda = GPIO_NUM_0;
 constexpr gpio_num_t i2cScl = GPIO_NUM_1;
-constexpr gpio_num_t ssiCs = GPIO_NUM_10;
-constexpr gpio_num_t ssiClock = GPIO_NUM_21;
-constexpr gpio_num_t ssiData = GPIO_NUM_3;
+constexpr gpio_num_t ssiCs = GPIO_NUM_5;
+constexpr gpio_num_t ssiClock = GPIO_NUM_6;
+constexpr gpio_num_t ssiData = GPIO_NUM_7;
 constexpr uint32_t ssiPhaseDelayUs = 5;  // Allow the level shifter's pull-ups to settle.
 
 constexpr float twoPi = 6.28318530718f;
-constexpr float degreesToRadians = twoPi / 360.0f;
-constexpr float maxValveSpeed = 30.0f;
-constexpr float positionTolerance = 0.6f;
-constexpr float travelTolerance = 2.0f;
+constexpr int encoderBits = 10;
+constexpr int encoderCounts = 1 << encoderBits;
+constexpr float rpmToRadiansPerSecond = twoPi / 60;
+constexpr float maxMotorRpm = 100.0f;
+constexpr float defaultSupply = 12.0f;
+constexpr float alignmentVoltageCap = 2.0f;
+constexpr int travelTolerance = 6;
 constexpr uint32_t commandTimeoutMs = 3000;
 constexpr uint32_t stallTimeoutMs = 4000;
 constexpr int i2cTimeoutMs = 3;
 constexpr int serialBufferSize = 256;
 
-constexpr bool isSign(int value) {
-    return value == -1 || value == 1;
-}
-
-static_assert(supplyVolts >= 7.4f && supplyVolts <= 16.0f, "Check the FIT1035 supply voltage");
-static_assert(motorVoltageLimit > 0 && motorVoltageLimit <= supplyVolts, "Invalid motor voltage limit");
-static_assert(!calibrated || (
-    valveClosedCount >= 0 && valveClosedCount < 1024 &&
-    isSign(valveOpeningCountSign) && isSign(motorOpeningSign) &&
-    isSign(rotorDirection) && rotorElectricalZero >= 0 && rotorElectricalZero < twoPi &&
-    valveTravelDeg >= 1 && valveTravelDeg <= 180 && motorToValveRatio > 0
-), "Complete the mechanical and electrical calibration before enabling motion");
+Calibration calibration{};
+bool calibrated = false;
+FirmwareUpdate firmwareUpdate;
 
 i2c_master_dev_handle_t rotorDevice;
-i2c_master_dev_handle_t roomDevice;
 
 void initI2c() {
     i2c_master_bus_config_t busConfig{};
@@ -76,14 +68,12 @@ void initI2c() {
     deviceConfig.scl_speed_hz = 400000;
     deviceConfig.device_address = 0x36;
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &deviceConfig, &rotorDevice));
-    deviceConfig.device_address = 0x44;
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &deviceConfig, &roomDevice));
 }
 
 void initSerial() {
     usb_serial_jtag_driver_config_t config{};
     config.tx_buffer_size = serialBufferSize;
-    config.rx_buffer_size = serialBufferSize;
+    config.rx_buffer_size = 2 * (firmwareChunkSize + 64);
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&config));
 }
 
@@ -94,68 +84,28 @@ uint32_t nowMs() {
 class RotorEncoder : public Sensor {
 public:
     using Sensor::init;
-    bool healthy = false;
+    int count = -1;
     bool failed = false;
+    bool aligning = false;
 
 private:
     float getSensorAngle() override {
-        constexpr uint8_t statusRegister = 0x0b;  // STATUS, then the two RAW ANGLE bytes
-        uint8_t data[3];
-        healthy = i2c_master_transmit_receive(rotorDevice, &statusRegister, 1, data,
-                                               sizeof(data), i2cTimeoutMs) == ESP_OK;
-        if (!healthy) {
-            failed = true;
+        if (aligning && failed) {
             return -1;
         }
-        healthy = (data[0] & 0x38) == 0x20;  // Magnet present, neither too weak nor too strong
-        failed |= !healthy;
-        return healthy ? (((data[1] & 0x0f) << 8) | data[2]) * (twoPi / 4096.0f) : -1;
-    }
-};
-
-class RoomSensor {
-public:
-    float temperature = NAN;
-    float humidity = NAN;
-
-    void poll(uint32_t now) {
-        if (now - started < (waiting ? 10u : 1000u)) {
-            return;
-        }
-        if (!waiting) {
-            started = now;
-            constexpr uint8_t measure = 0xfd;
-            waiting = i2c_master_transmit(roomDevice, &measure, 1, i2cTimeoutMs) == ESP_OK;
-            if (!waiting) {
-                temperature = humidity = NAN;
+        constexpr uint8_t statusRegister = 0x0b;  // STATUS, then the two RAW ANGLE bytes
+        uint8_t data[3];
+        if (i2c_master_transmit_receive(rotorDevice, &statusRegister, 1, data, sizeof(data), i2cTimeoutMs) != ESP_OK ||
+            (data[0] & 0x38) != 0x20) {  // Magnet present, neither too weak nor too strong.
+            if (aligning) {
+                gpio_set_level(enablePin, 0);
             }
-            return;
+            failed = true;
+            count = -1;
+            return -1;
         }
-
-        waiting = false;
-        uint8_t data[6];
-        if (i2c_master_receive(roomDevice, data, sizeof(data), i2cTimeoutMs) != ESP_OK ||
-            crc(data) != data[2] || crc(data + 3) != data[5]) {
-            temperature = humidity = NAN;
-            return;
-        }
-        temperature = -45.0f + 175.0f * ((data[0] << 8) | data[1]) / 65535.0f;
-        humidity = std::clamp(-6.0f + 125.0f * ((data[3] << 8) | data[4]) / 65535.0f, 0.0f, 100.0f);
-    }
-
-private:
-    uint32_t started = 0;
-    bool waiting = false;
-
-    static uint8_t crc(const uint8_t *bytes) {
-        uint8_t result = 0xff;
-        for (int i = 0; i < 2; ++i) {
-            result ^= bytes[i];
-            for (int bit = 0; bit < 8; ++bit) {
-                result = (result & 0x80) ? ((result << 1) ^ 0x31) : (result << 1);
-            }
-        }
-        return result;
+        count = ((data[1] & 0x0f) << 8) | data[2];
+        return count * (twoPi / 4096.0f);
     }
 };
 
@@ -167,7 +117,7 @@ int readValveCount() {
     const bool activeHigh = gpio_get_level(ssiData) == 1;
     bool startLow = false;
     int count = 0;
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < encoderBits; ++i) {
         gpio_set_level(ssiClock, 0);
         esp_rom_delay_us(ssiPhaseDelayUs);
         if (i == 0) {
@@ -181,16 +131,26 @@ int readValveCount() {
     return activeHigh && startLow ? count : -1;
 }
 
-float valveDegrees(int count) {
-    int delta = (1024 + valveOpeningCountSign * (count - valveClosedCount)) % 1024;
-    if (delta > 768) {
-        delta -= 1024;
+struct DriveRange {
+    int minimum = 0;
+    int maximum = 0;
+    int motorSign = 0;
+
+    int offset(int count) const {
+        return (encoderCounts + count - minimum) % encoderCounts;
     }
-    return delta * (360.0f / 1024.0f);
-}
+
+    int travel() const { return offset(maximum); }
+
+    bool valid() const {
+        return minimum >= 0 && minimum < encoderCounts && maximum >= 0 && maximum < encoderCounts &&
+               travel() > 0 && travel() <= encoderCounts / 2 && (motorSign == 1 || motorSign == -1);
+    }
+
+    bool operator==(const DriveRange &) const = default;
+};
 
 RotorEncoder rotor;
-RoomSensor room;
 BLDCDriver3PWM driver(pwmA, pwmB, pwmC, enablePin);
 BLDCMotor motor(7);
 
@@ -198,16 +158,18 @@ const char *fault = nullptr;
 bool motorReady = false;
 uint32_t lastReport = 0;
 uint32_t lastValveRead = 0;
-float position = NAN;
 float rotorSpeed = 0;
 int rawCount = -1;
 bool commandActive = false;
 uint32_t lastCommand = 0;
 uint32_t progressAt = 0;
-float target = 0;
-float speedLimit = 1;
-float progressPosition = 0;
+DriveRange driveRange;
+int targetOffset = 0;
+float motorRpmLimit = 1;
+int progressPosition = 0;
 int movementDirection = 0;
+int calibrationRequest = 0;
+const char *calibrationResult = "none";
 
 void stopMotor() {
     if (motor.enabled) {
@@ -224,33 +186,42 @@ void trip(const char *reason) {
     stopMotor();
 }
 
-bool initMotor(bool align) {
+void setMotorPower(float supply, float limit) {
+    driver.voltage_power_supply = supply;
+    driver.voltage_limit = supply;
+    motor.updateVoltageLimit(limit);
+}
+
+bool initMotor(bool align, float supply, float limit) {
     rotor.failed = false;
     rotor.init();
     if (rotor.failed) {
         trip("rotor_fault");
         return false;
     }
-    driver.voltage_power_supply = supplyVolts;
-    driver.voltage_limit = supplyVolts;
+    setMotorPower(supply, limit);
     // The ESP32-C3 SimpleFOC port uses LEDC timer 0 with a fixed default frequency.
-    if (!driver.init() || ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, 25000) != ESP_OK) {
+    if (!driver.initialized &&
+        (!driver.init() || ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, 25000) != ESP_OK)) {
+        driver.initialized = false;
         trip("driver_fault");
         return false;
     }
     motor.linkDriver(&driver);
     motor.linkSensor(&rotor);
     motor.controller = MotionControlType::velocity;
-    motor.voltage_limit = motorVoltageLimit;
-    motor.voltage_sensor_align = motorVoltageLimit;
-    motor.velocity_limit = maxValveSpeed * degreesToRadians * motorToValveRatio;
+    motor.voltage_sensor_align = std::min(limit, alignmentVoltageCap);
+    motor.velocity_limit = maxMotorRpm * rpmToRadiansPerSecond;
     motor.PID_velocity.P = 0.5f;
     motor.PID_velocity.I = 2.0f;
     motor.PID_velocity.output_ramp = 10.0f;
     motor.LPF_velocity.Tf = 0.08f;
-    if (!align) {
-        motor.zero_electric_angle = rotorElectricalZero;
-        motor.sensor_direction = rotorDirection > 0 ? Direction::CW : Direction::CCW;
+    if (align) {
+        motor.zero_electric_angle = NOT_SET;
+        motor.sensor_direction = Direction::UNKNOWN;
+    } else {
+        motor.zero_electric_angle = calibration.rotorElectricalZero;
+        motor.sensor_direction = calibration.rotorDirection > 0 ? Direction::CW : Direction::CCW;
     }
 
     const bool initialized = motor.init() && motor.initFOC();
@@ -266,6 +237,35 @@ bool initMotor(bool align) {
     return true;
 }
 
+void calibrateMotor(int request, float supply, float limit) {
+    if (request == calibrationRequest) {
+        return;
+    }
+    calibrationRequest = request;
+    calibrationResult = "failed";
+    if (commandActive) {
+        return;
+    }
+    stopMotor();
+    fault = nullptr;
+    esp_task_wdt_reset();
+    rotor.aligning = true;
+    motorReady = initMotor(true, supply, limit);
+    rotor.aligning = false;
+    if (!motorReady) {
+        return;
+    }
+    const Calibration measured{motor.zero_electric_angle, static_cast<int32_t>(motor.sensor_direction)};
+    if (saveCalibration(measured) != ESP_OK) {
+        motorReady = false;
+        trip("calibration_fault");
+        return;
+    }
+    calibration = measured;
+    calibrated = true;
+    calibrationResult = "saved";
+}
+
 bool parseNumber(const char *token, float &value) {
     if (token == nullptr) {
         return false;
@@ -275,48 +275,93 @@ bool parseNumber(const char *token, float &value) {
     return end != token && *end == '\0' && std::isfinite(value);
 }
 
+bool parseInteger(const char *token, int &value) {
+    if (token == nullptr) {
+        return false;
+    }
+    char *end;
+    errno = 0;
+    const long parsed = strtol(token, &end, 10);
+    if (end == token || *end != '\0' || errno == ERANGE ||
+        parsed < std::numeric_limits<int>::min() || parsed > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    value = static_cast<int>(parsed);
+    return true;
+}
+
+bool readMotorPower(char *&cursor, float &supply, float &limit) {
+    return parseNumber(strtok_r(nullptr, " ", &cursor), supply) &&
+           parseNumber(strtok_r(nullptr, " ", &cursor), limit) &&
+           supply >= 7.4f && supply <= 16.0f && limit >= 0.1f && limit <= supply &&
+           strtok_r(nullptr, " ", &cursor) == nullptr;
+}
+
 void command(char *line, uint32_t now) {
-    if (fault) {
-        return;
-    }
-    if (!calibrated) {
-        if (!motorReady && strcmp(line, "V1 CALIBRATE") == 0) {
-            motorReady = initMotor(true);
-            if (motorReady) {
-                char frame[48];
-                int length = snprintf(frame, sizeof(frame), "# FOC zero=%.7f direction=%d\n",
-                                      motor.zero_electric_angle, static_cast<int>(motor.sensor_direction));
-                if (length > 0 && length < static_cast<int>(sizeof(frame))) {
-                    usb_serial_jtag_write_bytes(frame, length, 0);
-                }
-            }
+    if (strncmp(line, "V1 OTA ", 7) == 0) {
+        const bool allowed = calibrated && motorReady && !fault;
+        if (allowed && strncmp(line + 7, "BEGIN ", 6) == 0) {
+            commandActive = false;
+            stopMotor();
         }
+        firmwareUpdate.command(line + 7, now, allowed);
         return;
     }
-    if (!motorReady) {
+    if (firmwareUpdate.active()) {
+        return;
+    }
+    if (strcmp(line, "V1 STOP") == 0) {
+        commandActive = false;
+        stopMotor();
         return;
     }
     char *cursor;
     const char *version = strtok_r(line, " ", &cursor);
     const char *verb = strtok_r(nullptr, " ", &cursor);
-    if (!version || !verb || strcmp(version, "V1") || strcmp(verb, "TARGET")) {
+    if (!version || !verb || strcmp(version, "V1")) {
         return;
     }
-    float angle, speed;
-    if (!parseNumber(strtok_r(nullptr, " ", &cursor), angle) ||
+    float supply, limit;
+    if (strcmp(verb, "CALIBRATE") == 0) {
+        int request;
+        if (parseInteger(strtok_r(nullptr, " ", &cursor), request) && request > 0 &&
+            readMotorPower(cursor, supply, limit)) {
+            calibrateMotor(request, supply, limit);
+        }
+        return;
+    }
+    if (strcmp(verb, "TARGET") || !calibrated || !motorReady || fault) {
+        return;
+    }
+    int count;
+    float speed;
+    DriveRange requested;
+    if (!parseInteger(strtok_r(nullptr, " ", &cursor), count) ||
         !parseNumber(strtok_r(nullptr, " ", &cursor), speed) ||
-        strtok_r(nullptr, " ", &cursor) || angle < 0 || angle > valveTravelDeg + 0.0051f ||
-        speed < 1 || speed > maxValveSpeed) {
+        !parseInteger(strtok_r(nullptr, " ", &cursor), requested.minimum) ||
+        !parseInteger(strtok_r(nullptr, " ", &cursor), requested.maximum) ||
+        !parseInteger(strtok_r(nullptr, " ", &cursor), requested.motorSign) ||
+        !readMotorPower(cursor, supply, limit) ||
+        !requested.valid() || count < 0 || count >= encoderCounts || requested.offset(count) > requested.travel() ||
+        speed < 1 || speed > maxMotorRpm) {
         return;
     }
-    target = std::min(angle, valveTravelDeg);
-    speedLimit = speed;
+    if (driver.voltage_power_supply != supply || motor.voltage_limit != limit) {
+        stopMotor();
+        setMotorPower(supply, limit);
+    }
+    if (driveRange != requested) {
+        stopMotor();
+        driveRange = requested;
+    }
+    targetOffset = driveRange.offset(count);
+    motorRpmLimit = speed;
     lastCommand = now;
     commandActive = true;
 }
 
 void readCommands(uint32_t now) {
-    static char line[80];
+    static char line[2 * firmwareChunkSize + sizeof("V1 OTA DATA ")];
     static size_t length = 0;
     static bool discard = false;
     char incoming[128];
@@ -346,28 +391,36 @@ void adjustValve(uint32_t now) {
         stopMotor();
         return;
     }
-    float error = target - position;
-    const float tolerance = target == 0 ? 0.18f : positionTolerance;
-    if (std::fabs(error) <= tolerance) {
+    int position = driveRange.offset(rawCount);
+    if (position >= encoderCounts - travelTolerance) {
+        position -= encoderCounts;
+    }
+    if (position > driveRange.travel() + travelTolerance) {
+        trip("range_fault");
+        return;
+    }
+    const int error = targetOffset - position;
+    const bool endpoint = targetOffset == 0 || targetOffset == driveRange.travel();
+    if (std::abs(error) <= (endpoint ? 0 : 1)) {
         stopMotor();
         return;
     }
 
     int direction = error > 0 ? 1 : -1;
-    float progress = (position - progressPosition) * direction;
-    if (direction != movementDirection || progress >= 0.7f) {
+    int progress = (position - progressPosition) * direction;
+    if (direction != movementDirection || progress >= 2) {
         movementDirection = direction;
         progressAt = now;
         progressPosition = position;
-    } else if (progress < -1.3f) {
+    } else if (progress <= -4) {
         trip("direction_fault");
         return;
     } else if (now - progressAt >= stallTimeoutMs) {
         trip("stalled");
         return;
     }
-    float degreesPerSecond = std::clamp(2.0f * std::fabs(error), 1.0f, speedLimit);
-    rotorSpeed = direction * motorOpeningSign * degreesPerSecond * degreesToRadians * motorToValveRatio;
+    float motorRpm = std::clamp(2.0f * std::abs(error), 1.0f, motorRpmLimit);
+    rotorSpeed = direction * driveRange.motorSign * motorRpm * rpmToRadiansPerSecond;
     if (!motor.enabled) {
         motor.enable();
     }
@@ -375,55 +428,44 @@ void adjustValve(uint32_t now) {
 
 void observeValve() {
     rawCount = readValveCount();
-    position = calibrated && rawCount >= 0 ? valveDegrees(rawCount) : NAN;
     if (!calibrated || fault) {
         return;
     }
-    if (!std::isfinite(position)) {
+    if (rawCount < 0) {
         trip("valve_encoder");
-    } else if (position < -travelTolerance || position > valveTravelDeg + travelTolerance) {
-        trip("range_fault");
     } else if (motorReady) {
         adjustValve(nowMs());
     }
 }
 
-void encodeReading(char (&buffer)[20], float value) {
-    if (std::isfinite(value)) {
-        snprintf(buffer, sizeof(buffer), "%.2f", value);
-    } else {
-        strcpy(buffer, "-");
-    }
-}
-
 void report() {
-    char temp[20], humidity[20], angle[20], travel[20];
-    encodeReading(temp, room.temperature);
-    encodeReading(humidity, room.humidity);
-    encodeReading(angle, position);
-    encodeReading(travel, calibrated ? valveTravelDeg : NAN);
+    if (!motorReady || fault) {
+        rotor.update();
+    }
+    char count[8] = "-";
+    if (rawCount >= 0 && rawCount < encoderCounts) {
+        snprintf(count, sizeof(count), "%d", rawCount);
+    }
     const char *status = !calibrated ? "uncalibrated" :
                          !commandActive ? "watchdog" :
                          motor.enabled ? "moving" : "ready";
     char frame[120];
-    int length = snprintf(frame, sizeof(frame), "V1 STATE %s %s %s %s %s\n",
-                          temp, humidity, angle, travel, fault ? fault : status);
+    const int rotorDirection = calibrated ? static_cast<int>(calibration.rotorDirection) : 0;
+    int length = snprintf(frame, sizeof(frame), "V1 STATE %s %s %s %d %d %d %s\n",
+                          count, fault ? fault : status, esp_app_get_description()->version, rotor.count,
+                          rotorDirection, calibrationRequest, calibrationResult);
     if (length > 0 && length < static_cast<int>(sizeof(frame))) {
         usb_serial_jtag_write_bytes(frame, length, 0);
-    }
-    if (!calibrated) {
-        rotor.update();
-        length = snprintf(frame, sizeof(frame), "# ENCODERS valve=%d rotor_rad=%.4f\n", rawCount,
-                          rotor.healthy ? rotor.getMechanicalAngle() : NAN);
-        if (length > 0 && length < static_cast<int>(sizeof(frame))) {
-            usb_serial_jtag_write_bytes(frame, length, 0);
-        }
     }
 }
 
 void controlStep() {
     uint32_t now = nowMs();
+    firmwareUpdate.expire(now);
     readCommands(now);
+    if (firmwareUpdate.active()) {
+        return;
+    }
     if (now - lastValveRead >= 10) {
         lastValveRead = now;
         observeValve();
@@ -436,7 +478,6 @@ void controlStep() {
             motor.move(rotorSpeed);
         }
     }
-    room.poll(now);
     if (now - lastReport >= 500) {
         lastReport = now;
         report();
@@ -454,6 +495,9 @@ void configureOutput(gpio_num_t pin, int level) {
 
 extern "C" void app_main() {
     configureOutput(enablePin, 0);
+    if (loadCalibration(calibration, calibrated) != ESP_OK) {
+        fault = "calibration_fault";
+    }
     configureOutput(ssiCs, 1);
     configureOutput(ssiClock, 1);
     ESP_ERROR_CHECK(gpio_set_direction(ssiData, GPIO_MODE_INPUT));
@@ -462,18 +506,15 @@ extern "C" void app_main() {
 
     vTaskDelay(pdMS_TO_TICKS(60));  // AEAT-6010 power-up time
     observeValve();
-    if (calibrated) {
-        if (!fault) {
-            motorReady = initMotor(false);
-        }
-        ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));
+    if (calibrated && !fault) {
+        motorReady = initMotor(false, defaultSupply, alignmentVoltageCap);
     }
+    confirmFirmware(calibrated && motorReady && !fault);
+    ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));
 
     while (true) {
         controlStep();
-        if (calibrated) {
-            esp_task_wdt_reset();
-        }
+        esp_task_wdt_reset();
         vTaskDelay(1);
     }
 }

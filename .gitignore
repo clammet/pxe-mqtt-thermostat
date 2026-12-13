@@ -1,11 +1,32 @@
+# macOS and FreeCAD backups
+.DS_Store
+*.FCBak
+*.FCStd[0-9]*
+
+# Generated hardware exports
+/hardware/**/print/
+
+# Python environment and generated files
 __pycache__/
+*.py[co]
 .venv/
+/.pytest_cache/
+/.coverage
+/.coverage.*
+
+# Package and release output
 dist/
+/release/
+
+# Local runtime, deployment, and editor settings
 /state/
 /config.toml
+/deploy/config.toml
+/deploy/fleet.yaml
 /settings.json
 /.vscode/settings.json
-firmware/include/calibration.h
+
+# ESP-IDF generated files
 /firmware/build/
 /firmware/managed_components/
 /firmware/sdkconfig

@@ -6,6 +6,7 @@ case "$version" in
 esac
 
 cd "$(dirname "$0")/.."
+sh deploy/build-firmware.sh
 python3 - "$version" <<'PY'
 import gzip
 import hashlib
@@ -21,6 +22,8 @@ prefix = f"usr/local/lib/{package}"
 inputs = [
     (Path(f"deploy/{package}.openrc"), f"etc/init.d/{package}", 0o755),
     (Path("LICENSE"), f"{prefix}/LICENSE", 0o644),
+    (Path("firmware/version.txt"), f"{prefix}/pxe_mqtt_thermostat/firmware.version", 0o644),
+    (Path("firmware/build/package/pxe_mqtt_thermostat.bin"), f"{prefix}/pxe_mqtt_thermostat/firmware.bin", 0o644),
     *((source, f"{prefix}/{source}", 0o644) for source in sorted(Path("pxe_mqtt_thermostat").glob("*.py"))),
 ]
 output = Path("dist") / f"{package}-{sys.argv[1]}-alpine.tar.gz"

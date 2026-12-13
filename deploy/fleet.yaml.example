@@ -8,6 +8,9 @@ clients:
     ram_root_size: 256M
     ram_data_size: 8M
     sd_updates: true
+    boot_options:
+      - dtparam=i2c_arm=on,i2c_arm_baudrate=100000
+      - dtoverlay=i2c-sensor,sht4x
     alpine:
       packages: [py3-paho-mqtt, py3-pyserial]
       services: [pxe-mqtt-thermostat]

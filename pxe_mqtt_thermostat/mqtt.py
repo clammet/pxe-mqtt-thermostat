@@ -7,7 +7,8 @@ from threading import Event
 
 import paho.mqtt.client as mqtt
 
-from .control import CHECKPOINT_PATTERN, MAX_TEMP, MIN_TEMP, MODES, NUMBERS, SCHEDULE_SLOTS
+from .calibration import CALIBRATION_BUTTONS
+from .control import CHECKPOINT_PATTERN, DIRECTIONS, DIRECTION_SETTINGS, MAX_TEMP, MIN_TEMP, MODES, NUMBERS, SCHEDULE_SLOTS
 
 LOG = logging.getLogger(__name__)
 
@@ -43,9 +44,13 @@ def discovery(device_id, name, base):
             "name": "Humidity", "unit_of_measurement": "%",
             "device_class": "humidity", "state_class": "measurement",
         }),
-        "valve_position": ("sensor", {"name": "Valve opening", "unit_of_measurement": "°"}),
-        "valve_target": ("sensor", {"name": "Target valve opening", "unit_of_measurement": "°"}),
+        "valve_position": ("sensor", {"name": "Valve position", "unit_of_measurement": "counts"}),
+        "valve_target": ("sensor", {"name": "Target valve position", "unit_of_measurement": "counts"}),
         "status": ("sensor", {"name": "Controller status", "entity_category": "diagnostic"}),
+        "motor_calibration": ("sensor", {"name": "Motor calibration", "entity_category": "diagnostic"}),
+        "rotor_position": ("sensor", {"name": "Rotor position", "unit_of_measurement": "counts",
+                                     "entity_category": "diagnostic"}),
+        "rotor_direction": ("sensor", {"name": "Rotor alignment direction", "entity_category": "diagnostic"}),
     }
     for key, spec in NUMBERS.items():
         entities[key] = ("number", {
@@ -54,6 +59,15 @@ def discovery(device_id, name, base):
         })
         if spec.unit:
             entities[key][1]["unit_of_measurement"] = spec.unit
+    for key, label in DIRECTION_SETTINGS.items():
+        entities[key] = ("select", {
+            "name": label, "options": list(DIRECTIONS), "command_topic": command(key), "entity_category": "config",
+        })
+    for key, label in CALIBRATION_BUTTONS.items():
+        entities[key] = ("button", {
+            "name": label, "command_topic": command(key), "payload_press": "PRESS",
+            "entity_category": "config", "qos": 0, "retain": False,
+        })
     for slot in range(1, SCHEDULE_SLOTS + 1):
         key = f"schedule_{slot}"
         entities[key] = ("text", {
@@ -62,7 +76,7 @@ def discovery(device_id, name, base):
         })
 
     for key, (component, fields) in entities.items():
-        if component != "climate":
+        if component not in ("climate", "button"):
             fields["state_topic"] = state(key)
         yield component, key, {
             "unique_id": f"{device_id}_{key}",
